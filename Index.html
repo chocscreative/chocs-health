@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en"><head><base target="_top"><meta charset="utf-8"><title>Chocs Health</title>
+<style>
+:root{color-scheme:dark;--bg:#090b11;--panel:#111620;--line:#283344;--silver:#b9c4d2;--blue:#46abff;--red:#ff4a57}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 18% 0,#112747,transparent 44%),var(--bg);color:#eef4ff;font:16px system-ui,sans-serif}main{max-width:1060px;margin:auto;padding:24px 18px 40px}header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:14px;margin-bottom:24px}h1,h2,p{margin:0}h1{font-size:1.3rem}h2{font-size:1.05rem}header img{width:76px;height:76px;object-fit:contain;border-radius:12px}header div{display:flex;align-items:center;gap:12px}.status{color:var(--silver);font-size:.85rem}button,input,select,textarea{font:inherit;color:inherit;background:#151d29;border:1px solid var(--line);border-radius:9px;padding:9px}button{cursor:pointer}button:hover,a{color:var(--blue)}button.primary{background:var(--blue);color:#061423;font-weight:750;border:0}button:disabled{opacity:.55;cursor:wait}textarea{width:100%;resize:vertical;min-height:80px}a{color:var(--blue)}.layout{display:grid;grid-template-columns:1.6fr 1fr;gap:16px}.panel{padding:16px;border:1px solid var(--line);background:var(--panel);border-radius:16px}.chat{min-height:220px;max-height:420px;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:14px 0}.bubble{padding:10px 13px;border-radius:12px;background:#1c2432;max-width:94%;white-space:pre-wrap;overflow-wrap:anywhere}.mine{align-self:end;background:#153553}.tools,.between{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:9px}.between{justify-content:space-between}.metrics{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:12px}.metric,.row{border:1px solid var(--line);border-radius:10px;padding:9px}.metric strong{display:block;color:var(--blue);font-size:1.2rem}.metric:last-child strong{color:var(--red)}.history{display:grid;gap:6px;margin-top:12px}.sub{color:var(--silver);font-size:.83rem}.draft{display:grid;gap:8px;margin:10px 0}.draft .row{display:grid;grid-template-columns:1fr 1fr 72px;gap:5px}.draft input,.draft select{width:100%;min-width:0}.draft .desc{grid-column:span 2}.draft .remove{color:var(--red)}details{margin-top:14px}#feedback{min-height:22px;margin-top:8px;color:var(--silver)}@media(max-width:720px){.layout{grid-template-columns:1fr}.chat{min-height:160px}main{padding:14px 10px}}
+</style></head><body><main>
+<header><div><img id="brand" src="__LOGO__" alt="" hidden><h1>Chocs Health</h1></div><a id="sheet" hidden>Open private sheet</a></header>
+<div class="layout">
+<section class="panel"><h2>Log in your own words</h2><div class="chat" id="chat" aria-live="polite"></div>
+<form id="form"><label for="message" class="sub">Message</label><textarea id="message" maxlength="1000" placeholder="Had a whey shake, drank 1 L of water and I’m at 5k steps."></textarea>
+<div class="tools"><button class="primary" type="submit">Send</button><button type="button" id="photoBtn">Food photo</button><button type="button" id="audioBtn">Voice input</button>
+<input id="photo" type="file" accept="image/*" hidden><input id="audio" type="file" accept="audio/*" capture="user" hidden></div>
+</form><div id="feedback" role="status"></div>
+<section id="review" hidden><h2>Review entries</h2><div id="draft" class="draft"></div><div class="tools"><button class="primary" id="save">Save to Sheets</button><button id="cancel">Discard draft</button></div></section>
+</section>
+<section class="panel"><h2>Daily dashboard</h2><div class="between"><label for="day" class="sub">Log date</label><input type="date" id="day"></div><div id="metrics" class="metrics"></div>
+<details open><summary>Daily entries</summary><div id="history" class="history"></div></details>
+<details><summary>History and trends</summary><div class="tools"><select id="period" aria-label="Trend period"><option value="7">7 days</option><option value="30">30 days</option><option value="90">90 days</option></select></div><div id="trend" class="history"></div></details>
+<details><summary>Import history</summary><p class="sub">Choose the private Chocs Health history JSON, then review the entries before saving.</p><input type="file" id="importer" accept=".json,application/json"></details>
+<details><summary>Samsung home screen</summary><p class="sub">Open the deployed link in Chrome or Samsung Internet and use the browser menu to add it to your home screen.</p></details>
+</section></div></main>
+<script>
+const $=id=>document.getElementById(id);
+const categories=['Food','Water','Steps','Weight','Exercise','Sleep','Medication','Calories','Protein','Fibre','Notes'];
+const units={Water:'mL',Steps:'steps',Weight:'kg',Sleep:'h',Calories:'kcal',Protein:'g',Fibre:'g'};
+const models={food:['image-classification','Xenova/vit-base-patch16-224-finetuned-food101'],voice:['automatic-speech-recognition','onnx-community/whisper-tiny.en']};
+const today=()=>new Intl.DateTimeFormat('en-CA',{timeZone:'Australia/Brisbane',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+function previous(day,days){const d=new Date(day+'T12:00:00Z');d.setUTCDate(d.getUTCDate()-days);return d.toISOString().slice(0,10);}
+const numeric=s=>Number(s.replaceAll(',','').replace(/k$/i,'000'));
+function parse(raw,defaultDate){
+  const explicit=raw.match(/\b\d{4}-\d{2}-\d{2}\b/)?.[0];
+  const date=explicit||(/\byesterday\b/i.test(raw)?previous(today(),1):/\btoday\b/i.test(raw)?today():defaultDate);
+  const out=[];
+  function add(category,text,value='',unit=units[category]||''){out.push({id:crypto.randomUUID(),date,category,text,value,unit,source:'Chat'});}
+  const clauses=raw.replace(/\b\d{4}-\d{2}-\d{2}\b/g,'').split(/[\n;]+|,(?!\d)|\s+(?:and|then|plus)\s+/i);
+  let foodContext=false;
+  for(const part of clauses){
+    const text=part.trim();
+    if(!text)continue;
+    const rules=[
+      ['Steps',/\b(\d+(?:,\d{3})*(?:\.\d+)?k?)\s*steps?\b/i],
+      ['Weight',/\b(\d+(?:\.\d+)?)\s*kg\b/i],
+      ['Water',/\b(\d+(?:\.\d+)?)\s*(m\s*l|l(?:itres?|iters?)?)\s+(?:of\s+)?(?:plain\s+)?water\b/i],
+      ['Sleep',/\b(?:slept|sleep)\s+(?:for\s+)?(\d+(?:\.\d+)?)\s*(?:h|hrs?|hours?)\b/i],
+      ['Calories',/\b(\d+(?:,\d{3})*)\s*(?:kcal|calories)\b/i],
+      ['Protein',/\b(\d+(?:\.\d+)?)\s*g\s+(?:of\s+)?protein\b/i],
+      ['Fibre',/\b(\d+(?:\.\d+)?)\s*g\s+(?:of\s+)?fib(?:re|er)\b/i]
+    ];
+    const exercise=/\b(workout|trained|training|push.?ups?|rows?|curls?|skipping|walked|ran|running|cycling|gym|press|sets|reps|squats?)\b/i.test(text);
+    const exerciseLoad=exercise&&!/\b(weight|weigh|weighed|weighing|scale)\b/i.test(text);
+    const medicine=/\b(mounjaro|medication|supplement|vitamin|coloxyl|injection|dose)\b/i.test(text);
+    const food=/\b(ate|had|meal|breakfast|lunch|dinner|snack|espresso|coffee|tea|steak|yogh?urt|egg|eggs|banana|pear|kiwi|chicken|rice|wraps?|juice|milk|shake|pizza|salmon|sandwich|whey|watermelon|burger|coke|berries|raspberries)\b/i.test(text);
+    const before=out.length;
+    for(const [kind,pattern] of rules){
+      if(kind==='Weight'&&(exerciseLoad||food||medicine))continue;
+      const m=text.match(pattern);
+      if(!m)continue;
+      let value=m[1].toLowerCase().endsWith('k')?Number(m[1].slice(0,-1))*1000:numeric(m[1]);
+      if(kind==='Water'&&!m[2].toLowerCase().startsWith('m'))value*=1000;
+      add(kind,text,value);
+    }
+    if(exercise)add('Exercise',text);
+    if(medicine)add('Medication',text);
+    const loggedWater=out.slice(before).some(item=>item.category==='Water');
+    if(food&&!medicine&&!exercise&&(!loggedWater||/\b(coffee|shake|whey|milk)\b/i.test(text))&&(!out.slice(before).some(item=>item.category==='Steps')))add('Food',text);
+    if(out.length===before)add(foodContext?'Food':/\bsleep|slept\b/i.test(text)?'Sleep':'Notes',text);
+    foodContext=food&&!exercise&&!medicine&&!loggedWater&&!out.slice(before).some(item=>['Steps','Weight'].includes(item.category));
+  }
+  return out;
+}
+function call(method,...args){return new Promise((resolve,reject)=>{
+  if(!window.google?.script?.run){reject(Error('Connect through the deployed Google web app to save or load entries.'));return;}
+  google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[method](...args);
+});}
+let rows=[],draft=[],busy=false,requestModels={};
+const status=msg=>{$('feedback').textContent=msg;};
+function say(msg,mine=false){const p=document.createElement('p');p.className='bubble'+(mine?' mine':'');p.textContent=msg;$('chat').append(p);p.scrollIntoView({block:'nearest'});}
+function displayDraft(entries){
+  draft=entries;$('review').hidden=!draft.length;$('draft').replaceChildren();
+  for(const r of draft){
+    const row=document.createElement('div');row.className='row';
+    const field=(label,value,update,type='text',cls='')=>{const e=document.createElement('input');e.type=type;e.value=value;e.setAttribute('aria-label',label);e.className=cls;e.oninput=()=>update(e.value);row.append(e);};
+    field('Date',r.date,v=>r.date=v,'date');
+    const select=document.createElement('select');select.setAttribute('aria-label','Category');
+    for(const c of categories)select.add(new Option(c,c,c===r.category,c===r.category));
+    select.onchange=()=>{r.category=select.value;r.unit=units[r.category]||'';displayDraft(draft);};row.append(select);
+    field('Value',r.value,v=>r.value=v===''?'':Number(v),'number');
+    row.lastChild.step='any';
+    field('Description',r.text,v=>r.text=v,'text','desc');
+    const remove=document.createElement('button');remove.textContent='Remove';remove.className='remove';remove.onclick=()=>displayDraft(draft.filter(x=>x!==r));row.append(remove);
+    $('draft').append(row);
+  }
+}
+function metrics(date){
+  const list=rows.filter(r=>r[1]===date);
+  const result={};
+  for(const [label,unit] of Object.entries(units)){
+    const vals=list.filter(r=>r[2]===label&&r[4]!=='').map(r=>Number(r[4])).filter(Number.isFinite);
+    if(!vals.length)continue;
+    result[label]=label==='Steps'?Math.max(...vals):label==='Weight'?vals.at(-1):vals.reduce((a,b)=>a+b,0);
+  }
+  return result;
+}
+function showMetric(label,value){const node=document.createElement('div');node.className='metric';const cap=document.createElement('span');cap.className='sub';cap.textContent=label;const v=document.createElement('strong');v.textContent=value;node.append(cap,v);$('metrics').append(node);}
+function render(){
+  const day=$('day').value;const m=metrics(day);$('metrics').replaceChildren();
+  for(const k of ['Calories','Protein','Steps','Water','Weight','Sleep'])showMetric(k,m[k]===undefined?'—':Number(m[k].toFixed(2)).toLocaleString('en-AU')+' '+units[k]);
+  $('history').replaceChildren();
+  const list=rows.filter(r=>r[1]===day).reverse();
+  if(!list.length)$('history').textContent='No saved entries for this date.';
+  for(const r of list){const d=document.createElement('div');d.className='row';d.textContent=r[2]+' · '+r[3]+(r[4]===''?'':' · '+r[4]+' '+r[5]);$('history').append(d);}
+  $('trend').replaceChildren();
+  const range=Array.from({length:Number($('period').value)},(_,i)=>previous(day,i));
+  for(const key of Object.keys(units)){
+    const vals=range.map(d=>metrics(d)[key]).filter(v=>v!==undefined);
+    if(!vals.length)continue;
+    const avg=vals.reduce((a,b)=>a+b,0)/vals.length;
+    const item=document.createElement('div');item.className='row';item.textContent=key+' · '+avg.toLocaleString('en-AU',{maximumFractionDigits:1})+' '+units[key]+' average across '+vals.length+' logged days'+(key==='Weight'&&vals.length>1?' · '+(vals[0]-vals.at(-1)).toFixed(1)+' kg change':'');$('trend').append(item);
+  }
+  if(!$('trend').children.length)$('trend').textContent='Trends appear as you save entries.';
+}
+async function sync(){const log=await call('getLog');rows=log.rows;$('sheet').href=log.url;$('sheet').hidden=false;render();}
+function submitMessage(raw){
+  if(!raw)return;
+  if(busy||draft.length){status('Save or discard the current draft first.');return;}
+  say(raw,true);$('message').value='';
+  if(/\b(how|show|progress|summary|remaining|average|compare|trend)\b/i.test(raw)&&!/^(i |log |add )/i.test(raw)){
+    const date=/\byesterday\b/i.test(raw)?previous(today(),1):/\btoday\b/i.test(raw)?today():$('day').value;
+    const summary=metrics(date);
+    const parts=Object.entries(summary).map(([k,v])=>k+': '+Number(v.toFixed(2))+' '+units[k]);
+    if(summary.Calories!==undefined)parts.push(Math.max(0,1800-summary.Calories)+' kcal remaining against your 1,800 kcal target');
+    if(summary.Weight!==undefined)parts.push('Weight goal: 85 kg');
+    say(parts.length?date+' · '+parts.join(' · '):'No measured entries saved for '+date+'.');
+    return;
+  }
+  displayDraft(parse(raw,$('day').value));say('I’ve sorted your message into entries. Check them below before saving.');status('');
+}
+async function getModel(key){
+  if(!requestModels[key]){
+    requestModels[key]=import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.3').then(({pipeline,env})=>{
+      env.allowLocalModels=false;
+      return pipeline(...models[key],{device:'wasm',dtype:key==='voice'?'q8':'fp32'});
+    }).catch(e=>{delete requestModels[key];throw e;});
+  }
+  return requestModels[key];
+}
+async function media(file,key){
+  if(!file)return;
+  if(busy||draft.length){status('Save or discard the current draft first.');return;}
+  busy=true;status('Loading the on-device '+(key==='food'?'food model':'voice model')+'. The first download may take a while.');
+  try{
+    if(key==='food'){
+      const url=URL.createObjectURL(file);
+      try{
+        const model=await getModel(key);
+        const guesses=await model(url,{top_k:3});
+        const labels=guesses.map(g=>g.label.replaceAll('_',' '));
+        say('Possible matches: '+labels.join(', ')+'. Edit the food name and add the serving size if you know it.');
+        displayDraft([{id:crypto.randomUUID(),date:$('day').value,category:'Food',text:labels[0],value:'',unit:'',source:'Food photo'}]);
+      }finally{URL.revokeObjectURL(url);}
+    }else{
+      const audioContext=new AudioContext();
+      let decoded;
+      try{decoded=await audioContext.decodeAudioData(await file.arrayBuffer());}finally{await audioContext.close();}
+      if(decoded.duration>120)throw Error('Choose a recording under two minutes.');
+      const offline=new OfflineAudioContext(1,Math.ceil(decoded.duration*16000),16000);
+      const source=offline.createBufferSource();source.buffer=decoded;source.connect(offline.destination);source.start();
+      const sample=(await offline.startRendering()).getChannelData(0);
+      const model=await getModel(key);
+      const result=await model(sample,{chunk_length_s:25,stride_length_s:4});
+      $('message').value=result.text.trim();$('message').focus();
+    }
+    status('');
+  }catch(e){status('Could not process that file. '+e.message);}
+  finally{busy=false;}
+}
+$('form').onsubmit=e=>{e.preventDefault();submitMessage($('message').value.trim());};
+$('photoBtn').onclick=()=>$('photo').click();
+$('audioBtn').onclick=async()=>{
+  const b=$('audioBtn');
+  if(b.recorder?.state==='recording'){b.recorder.stop();return;}
+  if(busy||draft.length){status('Save or discard the current draft first.');return;}
+  if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder){$('audio').click();return;}
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    const chunks=[];const recorder=new MediaRecorder(stream);b.recorder=recorder;
+    recorder.ondataavailable=e=>chunks.push(e.data);
+    recorder.onstop=()=>{clearTimeout(b.timer);stream.getTracks().forEach(t=>t.stop());b.textContent='Voice input';busy=false;media(new Blob(chunks,{type:recorder.mimeType}),'voice');};
+    recorder.start();busy=true;b.textContent='Stop recording';status('Recording…');
+    b.timer=setTimeout(()=>{if(recorder.state==='recording')recorder.stop();},90000);
+  }catch{$('audio').click();status('Select an audio recording or use your keyboard microphone.');}
+};
+for(const [id,key] of [['photo','food'],['audio','voice']])$(id).onchange=e=>{const file=e.target.files[0];e.target.value='';media(file,key);};
+$('importer').onchange=async e=>{
+  const file=e.target.files[0];e.target.value='';
+  if(!file||busy||draft.length){if(file)status('Save or discard the current draft first.');return;}
+  try{const data=JSON.parse(await file.text());if(!Array.isArray(data)||!data.length||data.length>500||data.some(r=>!r||!categories.includes(r.category)||typeof r.text!=='string'||typeof r.date!=='string'||typeof r.id!=='string'))throw Error('Choose a valid Chocs Health history file.');
+  displayDraft(data);status(data.length+' entries ready for review.');}catch(err){status(err.message);}
+};
+$('cancel').onclick=()=>{if(!busy){displayDraft([]);status('Draft discarded.');}};
+$('save').onclick=async()=>{if(busy||!draft.length)return;busy=true;$('save').disabled=true;
+  try{const n=await call('saveLog',draft);displayDraft([]);say(n+' '+(n===1?'entry':'entries')+' saved to your private log.');status('');await sync();}
+  catch(e){status(e.message);}finally{busy=false;$('save').disabled=false;}};
+$('day').value=today();$('day').onchange=render;$('period').onchange=render;
+if($('brand').getAttribute('src').startsWith('data:'))$('brand').hidden=false;
+say('Tell me what you ate, drank or did today, or ask how your day is looking.');
+render();sync().catch(e=>status(e.message));
+</script></body></html>
