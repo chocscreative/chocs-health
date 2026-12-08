@@ -13,6 +13,16 @@
 <section id="review" hidden><h2>Review entries</h2><div id="draft" class="draft"></div><div class="tools"><button class="primary" id="save">Save to Sheets</button><button id="cancel">Discard draft</button></div></section>
 </section>
 <section class="panel"><h2>Daily dashboard</h2><div class="between"><label for="day" class="sub">Log date</label><input type="date" id="day"></div><div id="metrics" class="metrics"></div>
+<details id="afcd"><summary>Search Australian foods</summary>
+<div class="tools"><label for="afcdQuery">Food name</label><input id="afcdQuery" type="search" maxlength="120" placeholder="e.g. banana or cooked rice"></div>
+<p id="afcdStatus" class="sub" role="status"></p>
+<div id="afcdMatch" hidden>
+<label for="afcdFood">Matching food</label> <select id="afcdFood"></select>
+<div class="tools"><label for="afcdAmount">Amount eaten (<span id="afcdUnit">g</span>)</label><input id="afcdAmount" type="number" min="0.01" max="10000" step="any" value="100"><button type="button" id="afcdReview">Review food entry</button></div>
+<p id="afcdTotals" class="sub"></p>
+<details><summary>Full nutrient profile</summary><ul id="afcdNutrients"></ul></details></div>
+<p class="sub">Source <a href="https://www.foodstandards.gov.au/science-data/food-nutrient-databases/afcd/data-files" target="_blank" rel="noopener">Food Standards Australia New Zealand, Australian Food Composition Database, Release 3</a>. Converted from Excel. Values vary between brands and batches. Australian data may be unsuitable in other countries. <a href="https://www.foodstandards.gov.au/science-data/monitoringnutrients/afcd/datauserlicenceagreement" target="_blank" rel="noopener">Data licence and limitations</a></p>
+</details>
 <details id="barcodePanel"><summary>Scan a food barcode</summary>
 <p class="sub">Take a photo of the label or enter the digits. Product information comes from <a href="https://world.openfoodfacts.org/" target="_blank" rel="noopener">Open Food Facts</a>. Check it against the pack.</p>
 <div class="tools"><button type="button" id="scanBarcode">Scan barcode photo</button><input id="barcodePhoto" type="file" accept="image/*" capture="environment" hidden></div>
@@ -374,4 +384,73 @@ $('draftBarcode').onclick=()=>{
   $('review').scrollIntoView({block:'start'});
 };
 
+
+let afcdData, afcdLoad, afcdMatches=[];
+const afcdNormalize=value=>String(value).normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
+async function loadAfcd(){
+  const {default:encoded}=await import('./afcd-release-3.js');
+  const bytes=Uint8Array.from(atob(encoded),char=>char.charCodeAt(0));
+  const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+  const tables=await new Response(stream).json();
+  const liquids=new Map(tables.mL.rows.map(row=>[row[0],row]));
+  return tables.g.rows.flatMap(row=>{
+    const name=row[3], key=afcdNormalize(name), liquid=liquids.get(row[0]);
+    const food={name,key,unit:'g',row,columns:tables.g.columns};
+    return liquid?[food,{name,key,unit:'mL',row:liquid,columns:tables.mL.columns}]:[food];
+  });
+}
+function searchAfcd(){
+  const query=afcdNormalize($('afcdQuery').value);
+  const terms=query.split(' ');
+  const rank=food=>food.key===query?0:food.key.startsWith(query+' ')?1:food.key.includes(query)?2:3;
+  const matches=query.length<2?[]:afcdData.filter(food=>terms.every(term=>food.key.split(' ').some(word=>word.startsWith(term))));
+  afcdMatches=matches.sort((a,b)=>rank(a)-rank(b)||a.name.length-b.name.length||a.name.localeCompare(b.name)).slice(0,50);
+  $('afcdFood').replaceChildren(...afcdMatches.map((food,index)=>new Option(food.name+' · '+food.unit,index)));
+  $('afcdMatch').hidden=!afcdMatches.length;
+  $('afcdStatus').textContent=query.length<2?'Enter at least two letters.':matches.length>50?'Showing the first 50 matches. Add a word to narrow them down.':matches.length?'':'No foods match. Try a shorter name.';
+  renderAfcdFood();
+}
+function afcdMetrics(food,amount){
+  const [energy,protein,fibre]=[4,7,11].map(index=>food.row[index]);
+  return [['Calories',typeof energy==='number'?energy/4.184:null,'kcal'],['Protein',protein,'g'],['Fibre',fibre,'g']]
+    .filter(([,value])=>Number.isFinite(value))
+    .map(([category,value,unit])=>[category,Number((value*amount/100).toFixed(2)),unit]);
+}
+function renderAfcdFood(){
+  const food=afcdMatches[$('afcdFood').value];
+  if(!food)return;
+  const amount=$('afcdAmount').valueAsNumber;
+  $('afcdUnit').textContent=food.unit;
+  $('afcdTotals').textContent=Number.isFinite(amount)&&amount>0?afcdMetrics(food,amount).map(([category,value,unit])=>category+' '+value+' '+unit).join(' · '):'Enter an amount to see the serving estimate.';
+  const list=food.row.flatMap((value,index)=>{
+    if(index<4||value===null)return [];
+    const item=document.createElement('li');
+    item.textContent=food.columns[index]+': '+value;
+    return [item];
+  });
+  $('afcdNutrients').replaceChildren(...list);
+  $('afcdNutrients').parentElement.querySelector('summary').textContent='Full nutrient profile per 100 '+food.unit;
+}
+async function openAfcd(){
+  if(!afcdLoad){
+    $('afcdStatus').textContent='Loading Australian food data…';
+    afcdLoad=loadAfcd();
+  }
+  try{afcdData=await afcdLoad;searchAfcd();}
+  catch{$('afcdStatus').textContent='Could not load Australian food data. Close and reopen to retry.';afcdLoad=null;}
+}
+$('afcd').addEventListener('toggle',()=>{if($('afcd').open)openAfcd();});
+$('afcdQuery').addEventListener('input',()=>{if(afcdData)searchAfcd();});
+$('afcdFood').onchange=renderAfcdFood;
+$('afcdAmount').oninput=renderAfcdFood;
+$('afcdReview').onclick=()=>{
+  if(busy||draft.length){$('afcdStatus').textContent='Save or discard the current draft first.';return;}
+  const food=afcdMatches[$('afcdFood').value],input=$('afcdAmount');
+  if(!food||!input.reportValidity()||!Number.isFinite(input.valueAsNumber))return;
+  const amount=input.valueAsNumber;
+  const entry=(category,value,unit)=>({id:crypto.randomUUID(),date:$('day').value,category,text:food.name+' · '+amount+' '+food.unit,value,unit,source:'FSANZ AFCD Release 3'});
+  displayDraft([entry('Food',amount,food.unit),...afcdMetrics(food,amount).map(values=>entry(...values))]);
+  say('Check the food and portion before saving.');
+  $('review').scrollIntoView({block:'start'});
+};
 </script></body></html>
