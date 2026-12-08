@@ -13,6 +13,15 @@
 <section id="review" hidden><h2>Review entries</h2><div id="draft" class="draft"></div><div class="tools"><button class="primary" id="save">Save to Sheets</button><button id="cancel">Discard draft</button></div></section>
 </section>
 <section class="panel"><h2>Daily dashboard</h2><div class="between"><label for="day" class="sub">Log date</label><input type="date" id="day"></div><div id="metrics" class="metrics"></div>
+<details id="barcodePanel"><summary>Scan a food barcode</summary>
+<p class="sub">Take a photo of the label or enter the digits. Product information comes from <a href="https://world.openfoodfacts.org/" target="_blank" rel="noopener">Open Food Facts</a>. Check it against the pack.</p>
+<div class="tools"><button type="button" id="scanBarcode">Scan barcode photo</button><input id="barcodePhoto" type="file" accept="image/*" capture="environment" hidden></div>
+<div class="tools"><input id="barcode" aria-label="Barcode digits" inputmode="numeric" maxlength="14" placeholder="Barcode digits"><button id="lookupBarcode" type="button">Find product</button></div>
+<p id="barcodeStatus" class="sub" role="status"></p>
+<div id="barcodeMatch" hidden><p id="barcodeName"></p><p id="barcodeValues" class="sub"></p><div class="tools">
+<input id="barcodeGrams" aria-label="Serving weight in grams" type="number" min="1" max="10000" step="any" placeholder="Amount eaten (g)">
+<button type="button" id="draftBarcode">Review food entry</button></div></div>
+</details>
 <details open><summary>Daily entries</summary><div id="history" class="history"></div></details>
 <details><summary>History and trends</summary><div class="tools"><select id="period" aria-label="Trend period"><option value="7">7 days</option><option value="30">30 days</option><option value="90">90 days</option></select></div><div id="trend" class="history"></div></details>
 <details><summary>Import history</summary><p class="sub">Choose the private Chocs Health history JSON, then review the entries before saving.</p><input type="file" id="importer" accept=".json,application/json"></details>
@@ -206,4 +215,95 @@ $('day').value=today();$('day').onchange=render;$('period').onchange=render;
 if($('brand').getAttribute('src').startsWith('data:'))$('brand').hidden=false;
 say('Tell me what you ate, drank or did today, or ask how your day is looking.');
 render();sync().catch(e=>status(e.message));
+
+let barcodeProduct=null;
+let barcodeDecoder=null;
+const barcodeStatus=message=>{$('barcodeStatus').textContent=message;};
+async function lookupBarcode(raw){
+  const digits=raw.trim();
+  if(!/^(?:\d{8}|\d{12,14})$/.test(digits))throw Error('Enter the 8, 12, 13 or 14 digits printed on the pack.');
+  const fields='code,product_name,brands,nutriments';
+  const url='https://world.openfoodfacts.org/api/v2/product/'+digits+'?fields='+fields;
+  const response=await fetch(url,{credentials:'omit',referrerPolicy:'no-referrer'});
+  if(response.status===404)throw Error('No product found. Check the digits or enter the food in chat.');
+  if(!response.ok)throw Error('Product lookup is unavailable. Try again or log the food in chat.');
+  const data=await response.json();
+  if(data.status!==1||!data.product?.product_name)throw Error('No named product found for this barcode. Enter the food in chat.');
+  return {code:digits,name:[data.product.product_name,data.product.brands].filter(Boolean).join(' · '),nutrition:data.product.nutriments||{}};
+}
+function barcodeNutrients(product){
+  const n=product.nutrition;
+  return [['Calories',n['energy-kcal_100g'],'kcal'],['Protein',n.proteins_100g,'g'],['Fibre',n.fiber_100g,'g']]
+    .filter(([,value])=>typeof value==='number'&&Number.isFinite(value)&&value>=0);
+}
+function barcodeDraft(product,date,grams){
+  const source='Open Food Facts barcode';
+  const food=product.name.slice(0,850)+' · barcode '+product.code;
+  const entry=(category,text,value,unit)=>({id:crypto.randomUUID(),date,category,text,value,unit,source});
+  const valid=Number.isFinite(grams)&&grams>0;
+  const list=[entry('Food',food,valid?grams:'',valid?'g':'')];
+  if(valid){
+    for(const [category,value,unit] of barcodeNutrients(product)){
+      list.push(entry(category,product.name.slice(0,850)+' · '+grams+' g',Number((value*grams/100).toFixed(2)),unit));
+    }
+  }
+  return list;
+}
+async function decodeBarcode(file){
+  if(window.BarcodeDetector&&window.createImageBitmap){
+    try{
+      const bitmap=await createImageBitmap(file);
+      try{
+        const found=await new BarcodeDetector({formats:['ean_13','ean_8','upc_a','upc_e','itf']}).detect(bitmap);
+        if(found[0]?.rawValue&&found[0].format!=='upc_e')return found[0].rawValue;
+      }finally{bitmap.close();}
+    }catch{}
+  }
+  barcodeDecoder??=new Promise((resolve,reject)=>{
+    const script=document.createElement('script');
+    script.src='https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';
+    script.onload=()=>window.ZXing?resolve(window.ZXing):reject(Error('Barcode scanner unavailable.'));
+    script.onerror=()=>reject(Error('Barcode scanner unavailable.'));
+    document.head.append(script);
+  }).catch(error=>{barcodeDecoder=null;throw error;});
+  const ZXing=await barcodeDecoder;
+  const hints=new Map([[ZXing.DecodeHintType.POSSIBLE_FORMATS,[ZXing.BarcodeFormat.EAN_13,ZXing.BarcodeFormat.EAN_8,ZXing.BarcodeFormat.UPC_A,ZXing.BarcodeFormat.ITF]]]);
+  const reader=new ZXing.BrowserMultiFormatReader(hints);
+  const url=URL.createObjectURL(file);
+  try{return (await reader.decodeFromImageUrl(url)).getText();}
+  catch{throw Error('Could not read the barcode. Try a sharper photo or enter the digits.');}
+  finally{reader.reset();URL.revokeObjectURL(url);}
+}
+async function runBarcode(file){
+  if(busy||draft.length){barcodeStatus('Save or discard the current draft first.');return;}
+  busy=true;barcodeProduct=null;$('barcodeMatch').hidden=true;
+  barcodeStatus(file?'Reading barcode…':'Looking up product…');
+  try{
+    if(file)$('barcode').value=await decodeBarcode(file);
+    barcodeProduct=await lookupBarcode($('barcode').value);
+    $('barcodeName').textContent=barcodeProduct.name;
+    $('barcodeValues').textContent=barcodeNutrients(barcodeProduct).map(([name,value,unit])=>name+' '+value+' '+unit).join(' · ')||'No nutrition values listed.';
+    if(barcodeNutrients(barcodeProduct).length)$('barcodeValues').textContent+=' per 100 g';
+    $('barcodeGrams').value='';
+    $('barcodeMatch').hidden=false;
+    barcodeStatus('');
+  }catch(error){barcodeStatus(error.message);}
+  finally{busy=false;}
+}
+$('scanBarcode').onclick=()=>$('barcodePhoto').click();
+$('barcodePhoto').onchange=event=>{
+  const file=event.target.files[0];
+  event.target.value='';
+  if(file)runBarcode(file);
+};
+$('lookupBarcode').onclick=()=>runBarcode();
+$('draftBarcode').onclick=()=>{
+  if(!barcodeProduct||busy||draft.length){barcodeStatus('Save or discard the current draft first.');return;}
+  const input=$('barcodeGrams');
+  if(!input.checkValidity()){input.reportValidity();return;}
+  displayDraft(barcodeDraft(barcodeProduct,$('day').value,input.valueAsNumber));
+  say('Check the product and amounts below before saving.');
+  $('review').scrollIntoView({block:'start'});
+};
+
 </script></body></html>
